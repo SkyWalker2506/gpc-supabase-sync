@@ -30,6 +30,8 @@ const supabase = NAMESPACE
   : createClient('https://placeholder.supabase.co', 'placeholder-anon-key');
 
 const TABLE = 'kv_state';
+// Default workspace ID — the single workspace used by the solo-dev GPC project.
+const WORKSPACE_ID = (NAMESPACE && NAMESPACE.workspaceId) || '00000000-0000-0000-0000-000000000001';
 // Timestamp mirror key prefix — stores updated_at of the last known Supabase
 // value so we can skip stale echoes from watchState.
 const TS_PREFIX = 'gpc_sb_ts_';
@@ -88,6 +90,7 @@ async function pullState(key) {
     const { data, error } = await supabase
       .from(TABLE)
       .select('value, updated_at')
+      .eq('workspace_id', WORKSPACE_ID)
       .eq('key', key)
       .single();
     if (!error && data) {
@@ -118,7 +121,10 @@ async function pushState(key, value) {
   try {
     const { error } = await supabase
       .from(TABLE)
-      .upsert({ key, value, updated_at: updatedAt }, { onConflict: 'key' });
+      .upsert(
+        { workspace_id: WORKSPACE_ID, key, value, updated_at: new Date(updatedAt).toISOString() },
+        { onConflict: 'workspace_id,key' }
+      );
     if (error) throw error;
     syncStatus.pendingKeys.delete(key);
     if (syncStatus.pendingKeys.size === 0) _setStatus(navigator.onLine ? 'online' : 'offline');
@@ -146,7 +152,7 @@ function watchState(key, callback) {
     .channel('kv_state_' + key)
     .on(
       'postgres_changes',
-      { event: '*', schema: 'public', table: TABLE, filter: 'key=eq.' + key },
+      { event: '*', schema: 'public', table: TABLE, filter: 'key=eq.' + key + '&workspace_id=eq.' + WORKSPACE_ID },
       (payload) => {
         const row = payload.new;
         if (!row) return;
@@ -182,6 +188,7 @@ async function migrateFromLocalStorage(keys) {
       const { data, error } = await supabase
         .from(TABLE)
         .select('key')
+        .eq('workspace_id', WORKSPACE_ID)
         .eq('key', key)
         .single();
       if (error || !data) {
