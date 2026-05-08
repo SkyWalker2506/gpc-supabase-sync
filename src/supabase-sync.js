@@ -1,0 +1,292 @@
+// Golf Paper Craft — Supabase Sync
+// ES module. Drop-in replacement for gpc-firebase-sync.
+// Exposes window.GPC_FIREBASE (same namespace) for zero-change adoption.
+// Backend: Supabase Postgres kv_state table + Realtime.
+//
+// Usage (in HTML):
+//   <script>
+//     window.GPC_SUPABASE_NAMESPACE = {
+//       url: 'https://YOUR_PROJECT.supabase.co',
+//       anonKey: 'YOUR_ANON_KEY'
+//     };
+//   </script>
+//   <script type="module" src="./lib/supabase-sync/src/supabase-sync.js?v=1"></script>
+//
+// Then in any other script: await window.GPC_FIREBASE_READY  (Promise)
+//                            window.GPC_FIREBASE.pullState(key)
+//                            window.GPC_FIREBASE.pushState(key, value)
+//                            window.GPC_FIREBASE.watchState(key, callback)
+//                            window.GPC_FIREBASE.syncNow()
+
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+const NAMESPACE = window.GPC_SUPABASE_NAMESPACE || null;
+if (!NAMESPACE || !NAMESPACE.url || !NAMESPACE.anonKey) {
+  console.warn('[GPC_SUPABASE] window.GPC_SUPABASE_NAMESPACE not configured. Set { url, anonKey } before loading this module.');
+}
+
+const supabase = NAMESPACE
+  ? createClient(NAMESPACE.url, NAMESPACE.anonKey)
+  : createClient('https://placeholder.supabase.co', 'placeholder-anon-key');
+
+const TABLE = 'kv_state';
+// Timestamp mirror key prefix — stores updated_at of the last known Supabase
+// value so we can skip stale echoes from watchState.
+const TS_PREFIX = 'gpc_sb_ts_';
+
+// Capture original setItem BEFORE any interceptor is installed.
+const _origSetItem = localStorage.setItem.bind(localStorage);
+
+// -- Status ------------------------------------------------------------------
+const _statusListeners = [];
+const syncStatus = {
+  state: navigator.onLine ? 'online' : 'offline',
+  pendingKeys: new Set(),
+};
+function _setStatus(state) {
+  if (syncStatus.state === state) return;
+  syncStatus.state = state;
+  _statusListeners.forEach((fn) => { try { fn(syncStatus); } catch (_) {} });
+}
+window.addEventListener('online', () => {
+  if (syncStatus.pendingKeys.size === 0) _setStatus('online');
+});
+window.addEventListener('offline', () => _setStatus('offline'));
+
+// -- Helpers -----------------------------------------------------------------
+function _localTs(key) {
+  return Number(localStorage.getItem(TS_PREFIX + key) || 0);
+}
+function _storeLocalTs(key, ts) {
+  _origSetItem(TS_PREFIX + key, String(ts));
+}
+function _localValue(key) {
+  try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (_) { return null; }
+}
+
+// -- Echo prevention ---------------------------------------------------------
+const _ownPushTs = new Map(); // key -> lastPushedTs (number)
+function _markOwnPush(key, ts) {
+  _ownPushTs.set(key, ts);
+}
+function _isOwnEcho(key, ts) {
+  const last = _ownPushTs.get(key);
+  if (last === undefined) return false;
+  if (ts === last) return true;
+  if (ts > last) _ownPushTs.delete(key);
+  return false;
+}
+
+// -- Core API ----------------------------------------------------------------
+
+/**
+ * Pull value from Supabase. Supabase wins if its updated_at is newer than our
+ * local mirror timestamp, otherwise local wins.
+ */
+async function pullState(key) {
+  try {
+    const { data, error } = await supabase
+      .from(TABLE)
+      .select('value, updated_at')
+      .eq('key', key)
+      .single();
+    if (!error && data) {
+      const { value, updated_at } = data;
+      const localTs = _localTs(key);
+      if (updated_at > localTs) {
+        _origSetItem(key, JSON.stringify(value));
+        _storeLocalTs(key, updated_at);
+        return value;
+      }
+    }
+  } catch (e) {
+    console.warn('[GPC_SUPABASE] pullState failed for', key, e);
+  }
+  return _localValue(key);
+}
+
+/**
+ * Push value to both Supabase and localStorage.
+ */
+async function pushState(key, value) {
+  const updatedAt = Date.now();
+  _origSetItem(key, JSON.stringify(value));
+  _storeLocalTs(key, updatedAt);
+  _markOwnPush(key, updatedAt);
+  syncStatus.pendingKeys.add(key);
+  _setStatus('syncing');
+  try {
+    const { error } = await supabase
+      .from(TABLE)
+      .upsert({ key, value, updated_at: updatedAt }, { onConflict: 'key' });
+    if (error) throw error;
+    syncStatus.pendingKeys.delete(key);
+    if (syncStatus.pendingKeys.size === 0) _setStatus(navigator.onLine ? 'online' : 'offline');
+  } catch (e) {
+    console.warn('[GPC_SUPABASE] pushState failed (kept local) for', key, e);
+    syncStatus.pendingKeys.delete(key);
+    if (syncStatus.pendingKeys.size === 0) _setStatus(navigator.onLine ? 'online' : 'offline');
+  }
+}
+
+// -- Sanitizer hooks ---------------------------------------------------------
+const _sanitizers = new Map();
+function registerSanitizer(key, fn) {
+  _sanitizers.set(key, fn);
+}
+
+/**
+ * Subscribe to live Supabase Realtime changes for key.
+ * callback(value) called only when updated_at is strictly newer than local AND
+ * not an echo of our own push.
+ * Returns an unsubscribe function.
+ */
+function watchState(key, callback) {
+  const channel = supabase
+    .channel('kv_state_' + key)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: TABLE, filter: 'key=eq.' + key },
+      (payload) => {
+        const row = payload.new;
+        if (!row) return;
+        const { value, updated_at } = row;
+        const localTs = _localTs(key);
+        if (updated_at > localTs && !_isOwnEcho(key, updated_at)) {
+          const sanitized = _sanitizers.has(key) ? _sanitizers.get(key)(value) : value;
+          _origSetItem(key, JSON.stringify(sanitized));
+          _storeLocalTs(key, updated_at);
+          try { callback(sanitized); } catch (e) { console.warn('[GPC_SUPABASE] watchState callback error', e); }
+          if (sanitized !== value) {
+            (async () => { try { await pushState(key, sanitized); } catch (_) {} })();
+          }
+        }
+      }
+    )
+    .subscribe();
+
+  return () => {
+    try { supabase.removeChannel(channel); } catch (_) {}
+  };
+}
+
+/**
+ * One-time migration: if localStorage has data for key and Supabase has no
+ * row yet, push the local value up.
+ */
+async function migrateFromLocalStorage(keys) {
+  for (const key of keys) {
+    const local = _localValue(key);
+    if (!local) continue;
+    try {
+      const { data, error } = await supabase
+        .from(TABLE)
+        .select('key')
+        .eq('key', key)
+        .single();
+      if (error || !data) {
+        console.log('[GPC_SUPABASE] migrating', key, 'to Supabase');
+        await pushState(key, local);
+      }
+    } catch (e) {
+      console.warn('[GPC_SUPABASE] migration failed for', key, e);
+    }
+  }
+}
+
+/**
+ * Pull all watched keys, apply to localStorage, dispatch storage events.
+ */
+async function syncNow() {
+  const keys = window.GPC_FIREBASE_KEYS || [];
+  _setStatus('syncing');
+  for (const k of keys) {
+    try {
+      const val = await pullState(k);
+      if (val !== null) {
+        try {
+          window.dispatchEvent(new StorageEvent('storage', {
+            key: k,
+            newValue: JSON.stringify(val),
+            storageArea: localStorage,
+          }));
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+  _setStatus(navigator.onLine ? 'online' : 'offline');
+}
+
+// -- localStorage interceptor ------------------------------------------------
+const _interceptedKeys = new Set();
+const _interceptDebounce = {};
+let _interceptInstalled = false;
+
+function interceptLocalStorage(keys) {
+  keys.forEach((k) => _interceptedKeys.add(k));
+  if (_interceptInstalled) return;
+  _interceptInstalled = true;
+
+  Object.defineProperty(localStorage, 'setItem', {
+    value: function (key, value) {
+      _origSetItem(key, value);
+      if (_interceptedKeys.has(key)) {
+        clearTimeout(_interceptDebounce[key]);
+        _interceptDebounce[key] = setTimeout(() => {
+          try {
+            const parsed = JSON.parse(value);
+            pushState(key, parsed);
+          } catch (_) {}
+        }, 300);
+      }
+    },
+    writable: true,
+    configurable: true,
+  });
+}
+
+// -- Export ------------------------------------------------------------------
+const GPC_FIREBASE = {
+  pullState,
+  pushState,
+  watchState,
+  syncNow,
+  syncStatus,
+  onStatusChange(fn) { _statusListeners.push(fn); },
+  migrateFromLocalStorage,
+  interceptLocalStorage,
+  registerSanitizer,
+};
+window.GPC_FIREBASE = GPC_FIREBASE;
+
+// Well-known editor keys
+const GPC_FIREBASE_KEYS = [
+  'gpc_editor_v1',
+  'gpc_course_overrides',
+  'gpc_ui_overrides',
+  'gpc_asset_overrides',
+];
+window.GPC_FIREBASE_KEYS = GPC_FIREBASE_KEYS;
+
+let _resolveReady;
+window.GPC_FIREBASE_READY = new Promise((res) => { _resolveReady = res; });
+
+interceptLocalStorage(GPC_FIREBASE_KEYS);
+
+const _unsubscribers = GPC_FIREBASE_KEYS.map((key) =>
+  watchState(key, (value) => {
+    try {
+      window.dispatchEvent(new StorageEvent('storage', {
+        key,
+        newValue: JSON.stringify(value),
+        storageArea: localStorage,
+      }));
+    } catch (_) {}
+  })
+);
+
+window.addEventListener('beforeunload', () => {
+  _unsubscribers.forEach((unsub) => { try { unsub(); } catch (_) {} });
+});
+
+migrateFromLocalStorage(GPC_FIREBASE_KEYS).finally(() => _resolveReady(GPC_FIREBASE));

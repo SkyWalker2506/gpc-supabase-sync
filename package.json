@@ -1,0 +1,15 @@
+{
+  "name": "gpc-supabase-sync",
+  "version": "0.1.0",
+  "description": "Supabase Postgres sync layer for Golf Paper Craft (drop-in for gpc-firebase-sync)",
+  "type": "module",
+  "main": "src/supabase-sync.js",
+  "peerDependencies": {
+    "@supabase/supabase-js": "^2.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SkyWalker2506/gpc-supabase-sync"
+  },
+  "license": "MIT"
+}
