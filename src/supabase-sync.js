@@ -309,22 +309,48 @@ const GPC_FIREBASE_KEYS = [
   'gpc_course_overrides',
   'gpc_ui_overrides',
   'gpc_asset_overrides',
+  'gpc_asset_uploads',
+  'gpc_image_edits_by_src',
 ];
 window.GPC_FIREBASE_KEYS = GPC_FIREBASE_KEYS;
 
 let _resolveReady;
 window.GPC_FIREBASE_READY = new Promise((res) => { _resolveReady = res; });
 
+// BroadcastChannel for same-origin cross-tab sync (sub-ms, no Supabase cold-start overhead).
+let _bc = null;
+try { _bc = new BroadcastChannel('gpc-sync'); } catch (_) {}
+
+if (_bc) {
+  _bc.addEventListener('message', (ev) => {
+    const { key, value } = ev.data || {};
+    if (!key || !GPC_FIREBASE_KEYS.includes(key)) return;
+    try {
+      // Write to localStorage so storage event listeners (game.js) wake up.
+      const serialized = JSON.stringify(value);
+      localStorage.setItem(key, serialized);
+      window.dispatchEvent(new StorageEvent('storage', {
+        key,
+        newValue: serialized,
+        storageArea: localStorage,
+      }));
+    } catch (_) {}
+  });
+}
+
 interceptLocalStorage(GPC_FIREBASE_KEYS);
 
 const _unsubscribers = GPC_FIREBASE_KEYS.map((key) =>
   watchState(key, (value) => {
     try {
+      const serialized = JSON.stringify(value);
       window.dispatchEvent(new StorageEvent('storage', {
         key,
-        newValue: JSON.stringify(value),
+        newValue: serialized,
         storageArea: localStorage,
       }));
+      // Broadcast to other same-origin tabs (e.g. game shell + editor open side-by-side).
+      if (_bc) _bc.postMessage({ key, value });
     } catch (_) {}
   })
 );
