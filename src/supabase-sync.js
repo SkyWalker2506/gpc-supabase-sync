@@ -56,11 +56,21 @@ window.addEventListener('online', () => {
 window.addEventListener('offline', () => _setStatus('offline'));
 
 // -- Helpers -----------------------------------------------------------------
+// All timestamps stored and compared as millisecond epoch numbers.
+// Supabase returns updated_at as ISO-8601 string — convert on the way in.
+function _toMs(ts) {
+  if (!ts) return 0;
+  if (typeof ts === 'number') return ts;
+  const n = Number(ts);
+  if (!isNaN(n)) return n;
+  // ISO string e.g. "2026-05-08T10:00:00.123Z"
+  return new Date(ts).getTime() || 0;
+}
 function _localTs(key) {
   return Number(localStorage.getItem(TS_PREFIX + key) || 0);
 }
 function _storeLocalTs(key, ts) {
-  _origSetItem(TS_PREFIX + key, String(ts));
+  _origSetItem(TS_PREFIX + key, String(_toMs(ts)));
 }
 function _localValue(key) {
   try { return JSON.parse(localStorage.getItem(key) || 'null'); } catch (_) { return null; }
@@ -74,8 +84,9 @@ function _markOwnPush(key, ts) {
 function _isOwnEcho(key, ts) {
   const last = _ownPushTs.get(key);
   if (last === undefined) return false;
-  if (ts === last) return true;
-  if (ts > last) _ownPushTs.delete(key);
+  const tsMs = _toMs(ts);
+  if (tsMs === last) return true;
+  if (tsMs > last) _ownPushTs.delete(key);
   return false;
 }
 
@@ -95,10 +106,11 @@ async function pullState(key) {
       .single();
     if (!error && data) {
       const { value, updated_at } = data;
+      const updatedAtMs = _toMs(updated_at);
       const localTs = _localTs(key);
-      if (updated_at > localTs) {
+      if (updatedAtMs > localTs) {
         _origSetItem(key, JSON.stringify(value));
-        _storeLocalTs(key, updated_at);
+        _storeLocalTs(key, updatedAtMs);
         return value;
       }
     }
@@ -141,13 +153,17 @@ function registerSanitizer(key, fn) {
   _sanitizers.set(key, fn);
 }
 
-/**
- * Subscribe to live Supabase Realtime changes for key.
- * callback(value) called only when updated_at is strictly newer than local AND
- * not an echo of our own push.
- * Returns an unsubscribe function.
- */
-function watchState(key, callback) {
+// -- Per-key channel registry (single channel, multiple subscribers) ---------
+// Ensures that calling watchState(key, cb) multiple times from the same page
+// does NOT create duplicate Supabase channels (which Realtime rejects after
+// the first subscribe() call for a given channel name).
+const _channels = new Map();   // key -> { channel, subs: Set<fn> }
+
+function _ensureChannel(key) {
+  if (_channels.has(key)) return _channels.get(key);
+
+  const entry = { channel: null, subs: new Set() };
+
   const channel = supabase
     .channel('kv_state_' + key)
     .on(
@@ -157,12 +173,13 @@ function watchState(key, callback) {
         const row = payload.new;
         if (!row) return;
         const { value, updated_at } = row;
+        const updatedAtMs = _toMs(updated_at);
         const localTs = _localTs(key);
-        if (updated_at > localTs && !_isOwnEcho(key, updated_at)) {
+        if (updatedAtMs > localTs && !_isOwnEcho(key, updatedAtMs)) {
           const sanitized = _sanitizers.has(key) ? _sanitizers.get(key)(value) : value;
           _origSetItem(key, JSON.stringify(sanitized));
-          _storeLocalTs(key, updated_at);
-          try { callback(sanitized); } catch (e) { console.warn('[GPC_SUPABASE] watchState callback error', e); }
+          _storeLocalTs(key, updatedAtMs);
+          entry.subs.forEach((cb) => { try { cb(sanitized); } catch (e) { console.warn('[GPC_SUPABASE] watchState callback error', e); } });
           if (sanitized !== value) {
             (async () => { try { await pushState(key, sanitized); } catch (_) {} })();
           }
@@ -171,8 +188,28 @@ function watchState(key, callback) {
     )
     .subscribe();
 
+  entry.channel = channel;
+  _channels.set(key, entry);
+  return entry;
+}
+
+/**
+ * Subscribe to live Supabase Realtime changes for key.
+ * Multiple calls for the same key share a single Realtime channel.
+ * callback(value) called only when updated_at is strictly newer than local AND
+ * not an echo of our own push.
+ * Returns an unsubscribe function.
+ */
+function watchState(key, callback) {
+  const entry = _ensureChannel(key);
+  entry.subs.add(callback);
+
   return () => {
-    try { supabase.removeChannel(channel); } catch (_) {}
+    entry.subs.delete(callback);
+    if (entry.subs.size === 0) {
+      try { supabase.removeChannel(entry.channel); } catch (_) {}
+      _channels.delete(key);
+    }
   };
 }
 
@@ -272,22 +309,48 @@ const GPC_FIREBASE_KEYS = [
   'gpc_course_overrides',
   'gpc_ui_overrides',
   'gpc_asset_overrides',
+  'gpc_asset_uploads',
+  'gpc_image_edits_by_src',
 ];
 window.GPC_FIREBASE_KEYS = GPC_FIREBASE_KEYS;
 
 let _resolveReady;
 window.GPC_FIREBASE_READY = new Promise((res) => { _resolveReady = res; });
 
+// BroadcastChannel for same-origin cross-tab sync (sub-ms, no Supabase cold-start overhead).
+let _bc = null;
+try { _bc = new BroadcastChannel('gpc-sync'); } catch (_) {}
+
+if (_bc) {
+  _bc.addEventListener('message', (ev) => {
+    const { key, value } = ev.data || {};
+    if (!key || !GPC_FIREBASE_KEYS.includes(key)) return;
+    try {
+      // Write to localStorage so storage event listeners (game.js) wake up.
+      const serialized = JSON.stringify(value);
+      localStorage.setItem(key, serialized);
+      window.dispatchEvent(new StorageEvent('storage', {
+        key,
+        newValue: serialized,
+        storageArea: localStorage,
+      }));
+    } catch (_) {}
+  });
+}
+
 interceptLocalStorage(GPC_FIREBASE_KEYS);
 
 const _unsubscribers = GPC_FIREBASE_KEYS.map((key) =>
   watchState(key, (value) => {
     try {
+      const serialized = JSON.stringify(value);
       window.dispatchEvent(new StorageEvent('storage', {
         key,
-        newValue: JSON.stringify(value),
+        newValue: serialized,
         storageArea: localStorage,
       }));
+      // Broadcast to other same-origin tabs (e.g. game shell + editor open side-by-side).
+      if (_bc) _bc.postMessage({ key, value });
     } catch (_) {}
   })
 );
